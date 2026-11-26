@@ -4598,6 +4598,10 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 	p->rt.on_rq		= 0;
 	p->rt.on_list		= 0;
 
+	INIT_LIST_HEAD(&p->grr.run_list);
+	p->grr.time_slice	= GRR_TIMESLICE;
+	p->grr.on_rq		= false;
+
 #ifdef CONFIG_SCHED_CLASS_EXT
 	init_scx_entity(&p->scx);
 #endif
@@ -4848,6 +4852,8 @@ int sched_fork(u64 clone_flags, struct task_struct *p)
 
 	if (rt_prio(p->prio)) {
 		p->sched_class = &rt_sched_class;
+	} else if (grr_policy(p->policy)) {
+		p->sched_class = &grr_sched_class;
 #ifdef CONFIG_SCHED_CLASS_EXT
 	} else if (task_should_scx(p->policy)) {
 		p->sched_class = &ext_sched_class;
@@ -5807,6 +5813,7 @@ void sched_tick(void)
 		rq->idle_balance = idle_cpu(cpu);
 		sched_balance_trigger(rq);
 	}
+	grr_balance_tick(rq);
 }
 
 #ifdef CONFIG_NO_HZ_FULL
@@ -7577,6 +7584,9 @@ const struct sched_class *__setscheduler_class(int policy, int prio)
 	if (rt_prio(prio))
 		return &rt_sched_class;
 
+	if (grr_policy(policy))
+		return &grr_sched_class;
+
 #ifdef CONFIG_SCHED_CLASS_EXT
 	if (task_should_scx(policy))
 		return &ext_sched_class;
@@ -8373,6 +8383,181 @@ void sched_setnuma(struct task_struct *p, int nid)
 }
 #endif /* CONFIG_NUMA_BALANCING */
 
+static struct task_struct **grr_collect_all_tasks(unsigned int *nr_tasks)
+{
+	struct task_struct **tasks;
+	struct task_struct *g, *p;
+	unsigned int capacity = 0, nr = 0;
+
+	read_lock(&tasklist_lock);
+	for_each_process_thread(g, p) {
+		if (grr_policy(READ_ONCE(p->policy)))
+			capacity++;
+	}
+	read_unlock(&tasklist_lock);
+
+	tasks = kcalloc(capacity, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks && capacity)
+		return ERR_PTR(-ENOMEM);
+
+	read_lock(&tasklist_lock);
+	for_each_process_thread(g, p) {
+		if (!grr_policy(READ_ONCE(p->policy)) || nr == capacity)
+			continue;
+		tasks[nr++] = get_task_struct(p);
+	}
+	read_unlock(&tasklist_lock);
+
+	*nr_tasks = nr;
+	return tasks;
+}
+
+static struct task_struct **grr_collect_process_tasks(struct task_struct *leader,
+						       unsigned int *nr_tasks)
+{
+	struct task_struct **tasks;
+	struct task_struct *p;
+	unsigned int capacity, nr = 0;
+
+	read_lock(&tasklist_lock);
+	capacity = get_nr_threads(leader);
+	read_unlock(&tasklist_lock);
+
+	tasks = kcalloc(capacity, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks && capacity)
+		return ERR_PTR(-ENOMEM);
+
+	read_lock(&tasklist_lock);
+	for_each_thread(leader, p) {
+		if (nr == capacity)
+			break;
+		tasks[nr++] = get_task_struct(p);
+	}
+	read_unlock(&tasklist_lock);
+
+	*nr_tasks = nr;
+	return tasks;
+}
+
+static void grr_put_task_array(struct task_struct **tasks, unsigned int nr_tasks)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr_tasks; i++)
+		put_task_struct(tasks[i]);
+	kfree(tasks);
+}
+
+static void grr_migrate_task_to_group(struct task_struct *p, int group)
+{
+	struct migration_arg arg;
+	int cpu, dst_cpu;
+
+	if (!grr_policy(READ_ONCE(p->policy)))
+		return;
+
+	cpu = task_cpu(p);
+	if (grr_cpu_in_group(cpu, group))
+		return;
+
+	dst_cpu = grr_find_idlest_cpu_in_group(p, group);
+	if (dst_cpu < 0 || dst_cpu == cpu)
+		return;
+
+	arg = (struct migration_arg) {
+		.task = p,
+		.dest_cpu = dst_cpu,
+	};
+	stop_one_cpu(cpu, migration_cpu_stop, &arg);
+}
+
+SYSCALL_DEFINE2(sched_assign_ncores_to_group, int, ncores, int, group)
+{
+	struct task_struct **tasks;
+	unsigned int i, nr_tasks;
+	int total = num_possible_cpus();
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (group != GRR_DEFAULT && group != GRR_PERFORMANCE)
+		return -EINVAL;
+	if ((total == 1 && ncores != 1) ||
+	    (total > 1 && (ncores <= 0 || ncores >= total)))
+		return -EINVAL;
+
+	tasks = grr_collect_all_tasks(&nr_tasks);
+	if (IS_ERR(tasks))
+		return PTR_ERR(tasks);
+
+	ret = grr_assign_cpus(ncores, group);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < nr_tasks; i++)
+		grr_migrate_task_to_group(tasks[i],
+					  READ_ONCE(tasks[i]->grr.group));
+out:
+	grr_put_task_array(tasks, nr_tasks);
+	return ret;
+}
+
+SYSCALL_DEFINE2(sched_assign_process_to_group, pid_t, pid, int, group)
+{
+	struct task_struct **tasks;
+	struct task_struct *leader, *p;
+	unsigned int i, nr_tasks;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (pid < 0 || (group != GRR_DEFAULT && group != GRR_PERFORMANCE))
+		return -EINVAL;
+
+	p = pid ? find_get_task_by_vpid(pid) : get_task_struct(current);
+	if (!p)
+		return -ESRCH;
+
+	leader = p->group_leader;
+	get_task_struct(leader);
+	put_task_struct(p);
+
+	tasks = grr_collect_process_tasks(leader, &nr_tasks);
+	put_task_struct(leader);
+	if (IS_ERR(tasks))
+		return PTR_ERR(tasks);
+	if (!nr_tasks) {
+		kfree(tasks);
+		return -ESRCH;
+	}
+
+	for (i = 0; i < nr_tasks; i++)
+		WRITE_ONCE(tasks[i]->grr.group, group);
+	for (i = 0; i < nr_tasks; i++)
+		grr_migrate_task_to_group(tasks[i], group);
+
+	grr_put_task_array(tasks, nr_tasks);
+	return 0;
+}
+
+SYSCALL_DEFINE1(sched_get_process_group, pid_t, pid)
+{
+	struct task_struct *p;
+	int group;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (pid < 0)
+		return -EINVAL;
+
+	p = pid ? find_get_task_by_vpid(pid) : get_task_struct(current);
+	if (!p)
+		return -ESRCH;
+	group = READ_ONCE(p->group_leader->grr.group);
+	put_task_struct(p);
+
+	return group;
+}
+
 #ifdef CONFIG_HOTPLUG_CPU
 /*
  * Invoked on the outgoing CPU in context of the CPU hotplug thread
@@ -8920,7 +9105,8 @@ void __init sched_init(void)
 	/* Make sure the linker didn't screw up */
 	BUG_ON(!sched_class_above(&stop_sched_class, &dl_sched_class));
 	BUG_ON(!sched_class_above(&dl_sched_class, &rt_sched_class));
-	BUG_ON(!sched_class_above(&rt_sched_class, &fair_sched_class));
+	BUG_ON(!sched_class_above(&rt_sched_class, &grr_sched_class));
+	BUG_ON(!sched_class_above(&grr_sched_class, &fair_sched_class));
 	BUG_ON(!sched_class_above(&fair_sched_class, &idle_sched_class));
 #ifdef CONFIG_SCHED_CLASS_EXT
 	BUG_ON(!sched_class_above(&fair_sched_class, &ext_sched_class));
@@ -8976,6 +9162,9 @@ void __init sched_init(void)
 		init_cfs_rq(&rq->cfs);
 		init_rt_rq(&rq->rt);
 		init_dl_rq(&rq->dl);
+		INIT_LIST_HEAD(&rq->grr.queue);
+		rq->grr.nr_running = 0;
+		rq->grr.next_balance = jiffies + GRR_BALANCE_INTERVAL;
 #ifdef CONFIG_FAIR_GROUP_SCHED
 		INIT_LIST_HEAD(&rq->leaf_cfs_rq_list);
 		rq->tmp_alone_branch = &rq->leaf_cfs_rq_list;
@@ -9063,6 +9252,7 @@ void __init sched_init(void)
 
 		zalloc_cpumask_var_node(&rq->scratch_mask, GFP_KERNEL, cpu_to_node(i));
 	}
+	init_grr_cpu_groups();
 
 	set_load_weight(&init_task, false);
 	init_task.se.slice = sysctl_sched_base_slice,

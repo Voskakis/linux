@@ -477,3 +477,6 @@
 469	i386	file_setattr		sys_file_setattr
 470	i386	listns			sys_listns
 471	i386	rseq_slice_yield	sys_rseq_slice_yield
+472	i386	sched_assign_ncores_to_group	sys_sched_assign_ncores_to_group
+473	i386	sched_assign_process_to_group	sys_sched_assign_process_to_group
+474	i386	sched_get_process_group	sys_sched_get_process_group

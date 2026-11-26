@@ -114,7 +114,7 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
 	.prio		= MAX_PRIO - 20,
 	.static_prio	= MAX_PRIO - 20,
 	.normal_prio	= MAX_PRIO - 20,
-	.policy		= SCHED_NORMAL,
+	.policy		= SCHED_GRR,
 	.cpus_ptr	= &init_task.cpus_mask,
 	.user_cpus_ptr	= NULL,
 	.cpus_mask	= CPU_MASK_ALL,
@@ -132,6 +132,11 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
 	.rt		= {
 		.run_list	= LIST_HEAD_INIT(init_task.rt.run_list),
 		.time_slice	= RR_TIMESLICE,
+	},
+	.grr		= {
+		.run_list	= LIST_HEAD_INIT(init_task.grr.run_list),
+		.time_slice	= GRR_TIMESLICE,
+		.group		= GRR_DEFAULT,
 	},
 	.tasks		= LIST_HEAD_INIT(init_task.tasks),
 #ifdef CONFIG_SMP

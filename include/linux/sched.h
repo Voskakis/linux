@@ -638,6 +638,16 @@ struct sched_rt_entity {
 #endif
 } __randomize_layout;
 
+#define GRR_TIMESLICE		(100 * HZ / 1000)
+
+/* Per-task state used by the group round-robin scheduling class. */
+struct sched_grr_entity {
+	struct list_head		run_list;
+	unsigned int		time_slice;
+	int			group;
+	bool				on_rq;
+};
+
 struct rq_flags;
 typedef struct task_struct *(*dl_server_pick_f)(struct sched_dl_entity *, struct rq_flags *rf);
 
@@ -881,6 +891,7 @@ struct task_struct {
 	struct sched_rt_entity		rt;
 	struct sched_dl_entity		dl;
 	struct sched_dl_entity		*dl_server;
+	struct sched_grr_entity		grr;
 #ifdef CONFIG_SCHED_CLASS_EXT
 	struct sched_ext_entity		scx;
 #endif

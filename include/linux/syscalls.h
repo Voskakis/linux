@@ -966,6 +966,9 @@ asmlinkage long sys_statx(int dfd, const char __user *path, unsigned flags,
 asmlinkage long sys_rseq(struct rseq __user *rseq, uint32_t rseq_len,
 			 int flags, uint32_t sig);
 asmlinkage long sys_rseq_slice_yield(void);
+asmlinkage long sys_sched_assign_ncores_to_group(int ncores, int group);
+asmlinkage long sys_sched_assign_process_to_group(pid_t pid, int group);
+asmlinkage long sys_sched_get_process_group(pid_t pid);
 asmlinkage long sys_open_tree(int dfd, const char __user *path, unsigned flags);
 asmlinkage long sys_open_tree_attr(int dfd, const char __user *path,
 				   unsigned flags,

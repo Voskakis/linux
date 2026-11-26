@@ -186,6 +186,8 @@ extern struct list_head asym_cap_list;
  */
 #define RUNTIME_INF		((u64)~0ULL)
 
+#define GRR_BALANCE_INTERVAL	(500 * HZ / 1000)
+
 static inline int idle_policy(int policy)
 {
 	return policy == SCHED_IDLE;
@@ -215,10 +217,15 @@ static inline int dl_policy(int policy)
 	return policy == SCHED_DEADLINE;
 }
 
+static inline int grr_policy(int policy)
+{
+	return policy == SCHED_GRR;
+}
+
 static inline bool valid_policy(int policy)
 {
 	return idle_policy(policy) || fair_policy(policy) ||
-		rt_policy(policy) || dl_policy(policy);
+		rt_policy(policy) || dl_policy(policy) || grr_policy(policy);
 }
 
 static inline int task_has_idle_policy(struct task_struct *p)
@@ -774,6 +781,13 @@ struct cfs_rq {
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 };
 
+/* A FIFO runqueue for the group round-robin scheduling class. */
+struct grr_rq {
+	struct list_head		queue;
+	unsigned int		nr_running;
+	unsigned long		next_balance;
+};
+
 #ifdef CONFIG_SCHED_CLASS_EXT
 /* scx_rq->flags, protected by the rq lock */
 enum scx_rq_flags {
@@ -1187,6 +1201,7 @@ struct rq {
 	struct cfs_rq		cfs;
 	struct rt_rq		rt;
 	struct dl_rq		dl;
+	struct grr_rq		grr;
 #ifdef CONFIG_SCHED_CLASS_EXT
 	struct scx_rq		scx;
 	struct sched_dl_entity	ext_server;
@@ -2792,8 +2807,15 @@ extern struct sched_class __sched_class_lowest[];
 extern const struct sched_class stop_sched_class;
 extern const struct sched_class dl_sched_class;
 extern const struct sched_class rt_sched_class;
+extern const struct sched_class grr_sched_class;
 extern const struct sched_class fair_sched_class;
 extern const struct sched_class idle_sched_class;
+
+void __init init_grr_cpu_groups(void);
+int grr_assign_cpus(int ncores, int group);
+bool grr_cpu_in_group(int cpu, int group);
+int grr_find_idlest_cpu_in_group(struct task_struct *p, int group);
+void grr_balance_tick(struct rq *rq);
 
 /*
  * Iterate only active classes. SCX can take over all fair tasks or be

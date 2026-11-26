@@ -863,8 +863,15 @@ __SYSCALL(__NR_listns, sys_listns)
 #define __NR_rseq_slice_yield 471
 __SYSCALL(__NR_rseq_slice_yield, sys_rseq_slice_yield)
 
+#define __NR_sched_assign_ncores_to_group 472
+__SYSCALL(__NR_sched_assign_ncores_to_group, sys_sched_assign_ncores_to_group)
+#define __NR_sched_assign_process_to_group 473
+__SYSCALL(__NR_sched_assign_process_to_group, sys_sched_assign_process_to_group)
+#define __NR_sched_get_process_group 474
+__SYSCALL(__NR_sched_get_process_group, sys_sched_get_process_group)
+
 #undef __NR_syscalls
-#define __NR_syscalls 472
+#define __NR_syscalls 475
 
 /*
  * 32 bit systems traditionally used different

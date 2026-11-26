@@ -72,4 +72,6 @@
 # include "ext/idle.c"
 #endif
 
+#include "grr.c"
+
 #include "syscalls.c"

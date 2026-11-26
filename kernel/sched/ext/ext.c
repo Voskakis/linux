@@ -5104,6 +5104,10 @@ bool task_should_scx(int policy)
 	if (!scx_enabled())
 		return false;
 
+	/* SCHED_GRR always belongs to the GRR scheduling class. */
+	if (policy == SCHED_GRR)
+		return false;
+
 	/* scx is taking over all SCHED_OTHER and SCHED_EXT tasks */
 	if (READ_ONCE(scx_switching_all))
 		return true;
