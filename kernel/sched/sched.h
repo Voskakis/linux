@@ -781,7 +781,6 @@ struct cfs_rq {
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 };
 
-/* A FIFO runqueue for the group round-robin scheduling class. */
 struct grr_rq {
 	struct list_head		queue;
 	unsigned int		nr_running;

@@ -406,7 +406,7 @@ static int kthread(void *_create)
 	 * The new thread inherited kthreadd's priority and CPU mask. Reset
 	 * back to default in case they have been changed.
 	 */
-	sched_setscheduler_nocheck(current, SCHED_NORMAL, &param);
+	sched_setscheduler_nocheck(current, SCHED_GRR, &param);
 
 	/* OK, tell user we're spawned, wait for stop or wakeup */
 	__set_current_state(TASK_UNINTERRUPTIBLE);
@@ -533,8 +533,7 @@ free_create:
  *
  * Description: This helper function creates and names a kernel
  * thread.  The thread will be stopped: use wake_up_process() to start
- * it.  See also kthread_run().  The new thread has SCHED_NORMAL policy and
- * is affine to all CPUs.
+	 * it.  See also kthread_run().  The new thread is affine to all CPUs.
  *
  * If thread is going to be bound on a particular cpu, give its node
  * in @node, to get NUMA affinity for kthread stack, or else give NUMA_NO_NODE.

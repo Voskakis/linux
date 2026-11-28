@@ -1442,6 +1442,9 @@ bool sched_can_stop_tick(struct rq *rq)
 			return false;
 	}
 
+	if (rq->grr.nr_running)
+		return false;
+
 	/*
 	 * If there's no RR tasks, but FIFO tasks, we can skip the tick, no
 	 * forced preemption between FIFO tasks.

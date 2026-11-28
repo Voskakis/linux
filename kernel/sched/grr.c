@@ -1,11 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * Group round-robin scheduling class.
- *
- * GRR tasks are split into two inherited groups.  Each group owns a
- * disjoint set of CPUs (except on UP, where both groups share CPU 0), and
- * tasks rotate through per-CPU FIFO queues with a fixed 100 ms quantum.
- */
 
 static cpumask_t grr_group_cpus[2];
 static DEFINE_RAW_SPINLOCK(grr_group_lock);
@@ -269,7 +262,6 @@ static void yield_task_grr(struct rq *rq)
 
 static void wakeup_preempt_grr(struct rq *rq, struct task_struct *p, int flags)
 {
-	/* Equal-class tasks wait for the current task's quantum to expire. */
 }
 
 static bool can_migrate_task_grr(struct task_struct *p, struct rq *src,
@@ -280,6 +272,46 @@ static bool can_migrate_task_grr(struct task_struct *p, struct rq *src,
 	if (!cpu_active(dst_cpu) || !cpumask_test_cpu(dst_cpu, p->cpus_ptr))
 		return false;
 	return grr_cpu_in_group(dst_cpu, READ_ONCE(p->grr.group));
+}
+
+static void fix_misplaced_tasks_grr(struct rq *rq)
+{
+	struct sched_grr_entity *grr;
+	int budget = rq->grr.nr_running;
+
+again:
+	list_for_each_entry(grr, &rq->grr.queue, run_list) {
+		struct task_struct *p = grr_task_of(grr);
+		struct rq *dst;
+		int dst_cpu, group = READ_ONCE(p->grr.group);
+
+		if (grr_cpu_in_group(cpu_of(rq), group))
+			continue;
+
+		dst_cpu = grr_find_idlest_cpu_in_group(p, group);
+		if (dst_cpu < 0 || dst_cpu == cpu_of(rq))
+			continue;
+
+		if (p == rq->curr || task_on_cpu(rq, p)) {
+			resched_curr(rq);
+			continue;
+		}
+
+		get_task_struct(p);
+		dst = cpu_rq(dst_cpu);
+		double_lock_balance(rq, dst);
+		if (task_rq(p) == rq && p->grr.on_rq &&
+		    can_migrate_task_grr(p, rq, dst_cpu)) {
+			move_queued_task_locked(rq, dst, p);
+			resched_curr(dst);
+		}
+		double_unlock_balance(rq, dst);
+		put_task_struct(p);
+
+		if (--budget > 0)
+			goto again;
+		break;
+	}
 }
 
 static bool pull_task_grr(struct rq *dst, bool idle)
@@ -329,8 +361,11 @@ out:
 
 static int balance_grr(struct rq *rq, struct rq_flags *rf)
 {
-	if (!rq->grr.nr_running)
+	if (!rq->grr.nr_running) {
+		rq_unpin_lock(rq, rf);
 		pull_task_grr(rq, true);
+		rq_repin_lock(rq, rf);
+	}
 
 	return rq->grr.nr_running != 0;
 }
@@ -371,7 +406,6 @@ static int select_task_rq_grr(struct task_struct *p, int prev_cpu, int flags)
 	if (best_cpu >= 0)
 		return best_cpu;
 
-	/* Affinity may make every CPU assigned to the group unavailable. */
 	best_cpu = prev_cpu;
 	for_each_cpu_and(cpu, p->cpus_ptr, cpu_active_mask) {
 		unsigned int load = READ_ONCE(cpu_rq(cpu)->nr_running);
@@ -403,6 +437,17 @@ static void prio_changed_grr(struct rq *rq, struct task_struct *p, u64 oldprio)
 {
 }
 
+static void switched_to_grr(struct rq *rq, struct task_struct *p)
+{
+	if (!task_on_rq_queued(p))
+		return;
+
+	if (!grr_cpu_in_group(cpu_of(rq), READ_ONCE(p->grr.group)) ||
+	    (!task_current_donor(rq, p) &&
+	     sched_class_above(&grr_sched_class, rq->donor->sched_class)))
+		resched_curr(rq);
+}
+
 static unsigned int get_rr_interval_grr(struct rq *rq, struct task_struct *p)
 {
 	return GRR_TIMESLICE;
@@ -421,10 +466,13 @@ void grr_balance_tick(struct rq *rq)
 		goto out;
 
 	rq->grr.next_balance = jiffies + GRR_BALANCE_INTERVAL;
+	rq_unpin_lock(rq, &rf);
+	fix_misplaced_tasks_grr(rq);
 	group = grr_group_for_cpu(cpu_of(rq));
 	idlest = find_idlest_cpu_in_group(group);
 	if (idlest == cpu_of(rq))
 		pull_task_grr(rq, rq->nr_running == 0);
+	rq_repin_lock(rq, &rf);
 out:
 	rq_unlock_irqrestore(rq, &rf);
 }
@@ -445,6 +493,7 @@ DEFINE_SCHED_CLASS(grr) = {
 	.set_cpus_allowed	= set_cpus_allowed_common,
 
 	.task_tick		= task_tick_grr,
+	.switched_to		= switched_to_grr,
 	.prio_changed		= prio_changed_grr,
 	.get_rr_interval	= get_rr_interval_grr,
 	.update_curr		= update_curr_grr,

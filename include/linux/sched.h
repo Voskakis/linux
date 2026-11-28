@@ -640,7 +640,6 @@ struct sched_rt_entity {
 
 #define GRR_TIMESLICE		(100 * HZ / 1000)
 
-/* Per-task state used by the group round-robin scheduling class. */
 struct sched_grr_entity {
 	struct list_head		run_list;
 	unsigned int		time_slice;
