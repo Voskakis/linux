@@ -314,7 +314,7 @@ static int mfill_establish_pmd(struct mfill_state *state)
 
 	dst_pmdval = pmdp_get_lockless(dst_pmd);
 	if (unlikely(pmd_none(dst_pmdval)) &&
-	    unlikely(__pte_alloc(dst_mm, dst_pmd)))
+	    unlikely(__pte_alloc(dst_mm, dst_pmd, state->dst_addr)))
 		return -ENOMEM;
 
 	dst_pmdval = pmdp_get_lockless(dst_pmd);
@@ -2055,13 +2055,13 @@ static ssize_t move_pages(struct userfaultfd_ctx *ctx, unsigned long dst_start,
 					err = -ENOENT;
 					break;
 				}
-				if (unlikely(__pte_alloc(mm, src_pmd))) {
+				if (unlikely(__pte_alloc(mm, src_pmd, src_addr))) {
 					err = -ENOMEM;
 					break;
 				}
 			}
 
-			if (unlikely(pte_alloc(mm, dst_pmd))) {
+			if (unlikely(pte_alloc(mm, dst_pmd, dst_addr))) {
 				err = -ENOMEM;
 				break;
 			}
