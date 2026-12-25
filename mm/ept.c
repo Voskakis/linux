@@ -17,6 +17,7 @@ struct ept_view {
 	struct xarray table_pages;
 	struct mm_struct *address_space;
 	unsigned long start;
+	unsigned long first_offset;
 	unsigned long length;
 	struct hlist_node node;
 	struct rcu_head cleanup;
@@ -24,6 +25,20 @@ struct ept_view {
 
 static DEFINE_HASHTABLE(ept_views, 8);
 static DEFINE_SPINLOCK(ept_views_lock);
+
+static void ept_register_view(struct vm_area_struct *memory_area, struct ept_view *view)
+{
+	refcount_set(&view->mapping_count, 1);
+	xa_init(&view->table_pages);
+	memory_area->vm_private_data = view;
+	view->address_space = memory_area->vm_mm;
+	view->start = memory_area->vm_start;
+	view->first_offset = memory_area->vm_pgoff << PAGE_SHIFT;
+	view->length = memory_area->vm_end - memory_area->vm_start;
+	spin_lock(&ept_views_lock);
+	hash_add_rcu(ept_views, &view->node, (unsigned long)view->address_space);
+	spin_unlock(&ept_views_lock);
+}
 
 static void ept_open_mapping(struct vm_area_struct *memory_area)
 {
@@ -35,7 +50,7 @@ static void ept_open_mapping(struct vm_area_struct *memory_area)
 static void ept_close_mapping(struct vm_area_struct *memory_area)
 {
 	struct ept_view *view = memory_area->vm_private_data;
-	unsigned long frame_number;
+	unsigned long offset;
 	struct page *table_page;
 
 	if (!refcount_dec_and_test(&view->mapping_count))
@@ -45,7 +60,7 @@ static void ept_close_mapping(struct vm_area_struct *memory_area)
 	hash_del_rcu(&view->node);
 	spin_unlock(&ept_views_lock);
 
-	xa_for_each(&view->table_pages, frame_number, table_page)
+	xa_for_each(&view->table_pages, offset, table_page)
 		put_page(table_page);
 	xa_destroy(&view->table_pages);
 	kfree_rcu(view, cleanup);
@@ -78,25 +93,22 @@ static pmd_t *ept_find_middle_entry(struct mm_struct *address_space,
 	return pmd_offset_lockless(upper_entry, upper_value, target_address);
 }
 
-static struct page *ept_get_table_page(struct mm_struct *address_space,
-				       unsigned long target_address)
+/*
+ * The caller holds RCU while walking. Do not nest the target directory
+ * lock inside the exposed entry lock, as they can be the same.
+ */
+static struct page *ept_current_table(struct mm_struct *address_space,
+				      unsigned long target_address)
 {
-	struct page *table_page = NULL;
-	spinlock_t *directory_lock;
-	pmd_t *middle_entry, middle_value;
+	pmd_t *middle_entry, value;
 
 	middle_entry = ept_find_middle_entry(address_space, target_address);
 	if (!middle_entry)
 		return NULL;
-	directory_lock = pmd_lock(address_space, middle_entry);
-	middle_value = pmdp_get(middle_entry);
-	if (pmd_present(middle_value) && !pmd_leaf(middle_value) &&
-	    !pmd_bad(middle_value)) {
-		table_page = pmd_page(middle_value);
-		get_page(table_page);
-	}
-	spin_unlock(directory_lock);
-	return table_page;
+	value = pmdp_get_lockless(middle_entry);
+	if (!pmd_present(value) || pmd_leaf(value) || pmd_bad(value))
+		return NULL;
+	return pmd_page(value);
 }
 
 static vm_fault_t ept_fault(struct vm_fault *fault)
@@ -105,54 +117,100 @@ static vm_fault_t ept_fault(struct vm_fault *fault)
 	struct ept_view *view = memory_area->vm_private_data;
 	unsigned long target_address = fault->pgoff << PMD_SHIFT;
 	unsigned long frame_number = zero_pfn(fault->address);
-	struct page *table_page;
-	vm_fault_t result;
-	int error;
+	pgprot_t protection = memory_area->vm_page_prot;
+	struct page *table_page, *previous_page;
+	vm_fault_t result = VM_FAULT_NOPAGE;
+	spinlock_t *entry_lock;
+	pte_t *entry;
 
-	table_page = ept_get_table_page(memory_area->vm_mm, target_address);
-	if (table_page) {
-		frame_number = page_to_pfn(table_page);
-		error = xa_insert(&view->table_pages, frame_number, table_page,
-				  GFP_KERNEL);
-		if (error) {
-			put_page(table_page);
-			if (error != -EBUSY)
-				return VM_FAULT_OOM;
-		}
-		return vmf_insert_pfn(memory_area, fault->address, frame_number);
+	/* munmap can detach tables after downgrading the mmap lock. */
+	rcu_read_lock();
+	table_page = ept_current_table(view->address_space, target_address);
+	if (table_page && !get_page_unless_zero(table_page)) {
+		rcu_read_unlock();
+		return VM_FAULT_NOPAGE;
 	}
+	rcu_read_unlock();
+	if (table_page)
+		frame_number = page_to_pfn(table_page);
+	if (!pfn_modify_allowed(frame_number, protection)) {
+		result = VM_FAULT_SIGBUS;
+		goto release;
+	}
+	pfnmap_setup_cachemode_pfn(frame_number, &protection);
 
 	/*
-	 * Insertion can itself allocate a table. If installation raced the
-	 * original walk, its invalidation may have preceded our zero entry.
+	 * Like vmf_insert_pfn(), but validate the target after allocating and
+	 * locking the destination. If it changed, retry on the next access.
 	 */
-	result = vmf_insert_pfn(memory_area, fault->address, frame_number);
-	if (result & VM_FAULT_ERROR)
-		return result;
-	table_page = ept_get_table_page(memory_area->vm_mm, target_address);
-	if (table_page) {
-		put_page(table_page);
-		ept_invalidate_zero_page(memory_area->vm_mm, target_address);
+	entry = get_locked_pte(view->address_space, fault->address, &entry_lock);
+	if (!entry) {
+		result = VM_FAULT_OOM;
+		goto release;
 	}
+	if (!pte_none(ptep_get(entry)) ||
+	    ept_current_table(view->address_space, target_address) != table_page)
+		goto unlock;
+
+	/* Each slot owns its reference until the translation is flushed. */
+	previous_page = xa_store(&view->table_pages, fault->pgoff, table_page, GFP_ATOMIC);
+	if (xa_is_err(previous_page)) {
+		result = VM_FAULT_OOM;
+		goto unlock;
+	}
+	set_pte_at(view->address_space, fault->address, entry,
+		   pte_mkspecial(pfn_pte(frame_number, protection)));
+	update_mmu_cache(memory_area, fault->address, entry);
+	table_page = previous_page;
+unlock:
+	pte_unmap_unlock(entry, entry_lock);
+release:
+	if (table_page)
+		put_page(table_page);
 	return result;
+}
+
+static int ept_move_mapping(struct vm_area_struct *memory_area)
+{
+	struct ept_view *view = kzalloc_obj(*view);
+
+	if (!view)
+		return -ENOMEM;
+
+	/*
+	 * mremap copied the original view and its mappings. The moved
+	 * fragment needs its own base address, even for a partial move.
+	 * Fault its entries back in with independent page references.
+	 */
+	zap_special_vma_range(memory_area, memory_area->vm_start,
+			      memory_area->vm_end - memory_area->vm_start);
+	ept_close_mapping(memory_area);
+	ept_register_view(memory_area, view);
+	return 0;
 }
 
 static const struct vm_operations_struct ept_mapping_operations = {
 	.open = ept_open_mapping,
 	.close = ept_close_mapping,
+	.mremap = ept_move_mapping,
 	.fault = ept_fault,
 };
 
 /* Walk existing tables only. Allocating here would recurse into pmd_install. */
-static void ept_clear_zero_entry(struct ept_view *view, unsigned long offset)
+static void ept_clear_entry(struct ept_view *view, unsigned long offset, bool zero_only)
 {
 	struct mm_struct *address_space = view->address_space;
-	unsigned long address = view->start + offset;
+	unsigned long address = view->start + (offset - view->first_offset);
 	struct vm_area_struct *memory_area;
+	struct page *table_page = NULL;
 	spinlock_t *entry_lock;
 	pmd_t *middle_entry;
 	pte_t *entry, value;
 
+	/* Avoid walking a hole where munmap is freeing the table hierarchy. */
+	memory_area = vma_lookup(address_space, address);
+	if (!memory_area || READ_ONCE(memory_area->vm_private_data) != view)
+		return;
 	middle_entry = ept_find_middle_entry(address_space, address);
 	if (!middle_entry)
 		return;
@@ -160,29 +218,53 @@ static void ept_clear_zero_entry(struct ept_view *view, unsigned long offset)
 	if (!entry)
 		return;
 	value = ptep_get(entry);
-	if (!pte_present(value) || !pte_special(value) || !is_zero_pfn(pte_pfn(value)))
+	if (!pte_present(value) || !pte_special(value))
+		goto unlock;
+	if (zero_only && !is_zero_pfn(pte_pfn(value)))
 		goto unlock;
 
 	/* A split or partial unmap may have changed ownership of this slot. */
 	memory_area = vma_lookup(address_space, address);
 	if (memory_area && READ_ONCE(memory_area->vm_ops) == &ept_mapping_operations &&
-	    READ_ONCE(memory_area->vm_private_data) == view)
+	    READ_ONCE(memory_area->vm_private_data) == view) {
 		ptep_clear_flush(memory_area, address, entry);
+		if (!zero_only)
+			table_page = xa_erase(&view->table_pages, offset >> PAGE_SHIFT);
+	}
 unlock:
 	pte_unmap_unlock(entry, entry_lock);
+	if (table_page)
+		put_page(table_page);
 }
 
-void ept_invalidate_zero_page(struct mm_struct *mm, unsigned long address)
+static void ept_invalidate(struct mm_struct *mm, unsigned long address,
+			   unsigned long size, bool zero_only)
 {
-	unsigned long offset = (address >> PMD_SHIFT) << PAGE_SHIFT;
+	unsigned long start = (address >> PMD_SHIFT) << PAGE_SHIFT;
+	unsigned long end = start + ((size >> PMD_SHIFT) << PAGE_SHIFT);
+	unsigned long offset;
 	struct ept_view *view;
 
 	rcu_read_lock();
 	hash_for_each_possible_rcu(ept_views, view, node, (unsigned long)mm) {
-		if (view->address_space == mm && offset < view->length)
-			ept_clear_zero_entry(view, offset);
+		if (view->address_space != mm)
+			continue;
+		offset = max(start, view->first_offset);
+		for (; offset < end && offset - view->first_offset < view->length;
+		     offset += PAGE_SIZE)
+			ept_clear_entry(view, offset, zero_only);
 	}
 	rcu_read_unlock();
+}
+
+void ept_invalidate_zero_page(struct mm_struct *mm, unsigned long address)
+{
+	ept_invalidate(mm, address, PMD_SIZE, true);
+}
+
+void ept_invalidate_range(struct mm_struct *mm, unsigned long address, unsigned long size)
+{
+	ept_invalidate(mm, address, size, false);
 }
 
 static int ept_mmap(struct file *file, struct vm_area_struct *memory_area)
@@ -201,19 +283,11 @@ static int ept_mmap(struct file *file, struct vm_area_struct *memory_area)
 	view = kzalloc_obj(*view);
 	if (!view)
 		return -ENOMEM;
-	refcount_set(&view->mapping_count, 1);
-	xa_init(&view->table_pages);
-	memory_area->vm_private_data = view;
 	vm_flags_clear(memory_area, VM_MAYWRITE | VM_MAYEXEC);
 	vm_flags_set(memory_area, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP |
 		     VM_DONTCOPY);
 	memory_area->vm_ops = &ept_mapping_operations;
-	view->address_space = memory_area->vm_mm;
-	view->start = memory_area->vm_start;
-	view->length = memory_area->vm_end - memory_area->vm_start;
-	spin_lock(&ept_views_lock);
-	hash_add_rcu(ept_views, &view->node, (unsigned long)view->address_space);
-	spin_unlock(&ept_views_lock);
+	ept_register_view(memory_area, view);
 	return 0;
 }
 

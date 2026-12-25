@@ -628,6 +628,14 @@ static bool move_pgt_entry(struct pagetable_move_control *pmc,
 	if (need_rmap_locks)
 		drop_rmap_locks(pmc->old);
 
+	/* A whole table move bypasses both pmd_install() and pte_free_tlb(). */
+	if (moved && (entry == NORMAL_PMD || entry == NORMAL_PUD)) {
+		unsigned long size = entry == NORMAL_PMD ? PMD_SIZE : PUD_SIZE;
+
+		ept_invalidate_range(pmc->old->vm_mm, pmc->old_addr, size);
+		ept_invalidate_range(pmc->new->vm_mm, pmc->new_addr, size);
+	}
+
 	return moved;
 }
 
