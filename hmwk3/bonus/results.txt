@@ -1,0 +1,37 @@
+x86_64:
+Median of 5 rounds
+
+1. Cost of one check (ns, loop overhead subtracted)
+   mincore      2987
+   ept             2
+   pagemap      3461
+
+2. Requests per second, all pages in memory
+   none      1065796
+   mincore    236670
+   ept       1076357
+
+3. Latency of requests for pages in memory, 1% other requests need the disk (us)
+                 p50      p99
+   none          1.5   2236.9
+   mincore       5.9     84.0
+   ept           1.5     74.6
+
+arm64:
+Median of 5 rounds
+
+1. Cost of one check (ns, loop overhead subtracted)
+   mincore      5654
+   ept             1
+   pagemap      7895
+
+2. Requests per second, all pages in memory
+   none      1762616
+   mincore    152783
+   ept       1784977
+
+3. Latency of requests for pages in memory, 1% other requests need the disk (us)
+                 p50      p99
+   none          1.6   2347.4
+   mincore       9.3    332.4
+   ept           1.7    231.6
