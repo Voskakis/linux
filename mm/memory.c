@@ -450,7 +450,7 @@ void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte,
 	}
 	spin_unlock(ptl);
 	if (!*pte)
-		ept_invalidate_zero_page(mm, address);
+		ept_invalidate_range(mm, address, PMD_SIZE);
 }
 
 int __pte_alloc(struct mm_struct *mm, pmd_t *pmd, unsigned long address)

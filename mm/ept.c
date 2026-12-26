@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-#include <linux/cred.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/hashtable.h>
 #include <linux/miscdevice.h>
@@ -47,12 +47,29 @@ static void ept_open_mapping(struct vm_area_struct *memory_area)
 	refcount_inc(&view->mapping_count);
 }
 
+static void ept_release_slots(struct ept_view *view, struct vm_area_struct *memory_area)
+{
+	unsigned long first = memory_area->vm_pgoff;
+	unsigned long last = first + vma_pages(memory_area) - 1;
+	unsigned long offset = (first << PAGE_SHIFT) - view->first_offset;
+	struct page *table_page;
+	unsigned long index;
+
+	if (memory_area->vm_start != view->start + offset)
+		return;
+
+	xa_for_each_range(&view->table_pages, index, table_page, first, last) {
+		table_page = xa_erase(&view->table_pages, index);
+		if (table_page)
+			put_page(table_page);
+	}
+}
+
 static void ept_close_mapping(struct vm_area_struct *memory_area)
 {
 	struct ept_view *view = memory_area->vm_private_data;
-	unsigned long offset;
-	struct page *table_page;
 
+	ept_release_slots(view, memory_area);
 	if (!refcount_dec_and_test(&view->mapping_count))
 		return;
 
@@ -60,8 +77,6 @@ static void ept_close_mapping(struct vm_area_struct *memory_area)
 	hash_del_rcu(&view->node);
 	spin_unlock(&ept_views_lock);
 
-	xa_for_each(&view->table_pages, offset, table_page)
-		put_page(table_page);
 	xa_destroy(&view->table_pages);
 	kfree_rcu(view, cleanup);
 }
@@ -148,6 +163,7 @@ static vm_fault_t ept_fault(struct vm_fault *fault)
 		result = VM_FAULT_OOM;
 		goto release;
 	}
+	smp_mb();
 	if (!pte_none(ptep_get(entry)) ||
 	    ept_current_table(view->address_space, target_address) != table_page)
 		goto unlock;
@@ -189,7 +205,7 @@ static int ept_move_mapping(struct vm_area_struct *memory_area)
 	return 0;
 }
 
-static const struct vm_operations_struct ept_mapping_operations = {
+static const struct vm_operations_struct ept_vm_ops = {
 	.open = ept_open_mapping,
 	.close = ept_close_mapping,
 	.mremap = ept_move_mapping,
@@ -197,7 +213,7 @@ static const struct vm_operations_struct ept_mapping_operations = {
 };
 
 /* Walk existing tables only. Allocating here would recurse into pmd_install. */
-static void ept_clear_entry(struct ept_view *view, unsigned long offset, bool zero_only)
+static void ept_clear_entry(struct ept_view *view, unsigned long offset)
 {
 	struct mm_struct *address_space = view->address_space;
 	unsigned long address = view->start + (offset - view->first_offset);
@@ -220,16 +236,13 @@ static void ept_clear_entry(struct ept_view *view, unsigned long offset, bool ze
 	value = ptep_get(entry);
 	if (!pte_present(value) || !pte_special(value))
 		goto unlock;
-	if (zero_only && !is_zero_pfn(pte_pfn(value)))
-		goto unlock;
 
 	/* A split or partial unmap may have changed ownership of this slot. */
 	memory_area = vma_lookup(address_space, address);
-	if (memory_area && READ_ONCE(memory_area->vm_ops) == &ept_mapping_operations &&
+	if (memory_area && READ_ONCE(memory_area->vm_ops) == &ept_vm_ops &&
 	    READ_ONCE(memory_area->vm_private_data) == view) {
 		ptep_clear_flush(memory_area, address, entry);
-		if (!zero_only)
-			table_page = xa_erase(&view->table_pages, offset >> PAGE_SHIFT);
+		table_page = xa_erase(&view->table_pages, offset >> PAGE_SHIFT);
 	}
 unlock:
 	pte_unmap_unlock(entry, entry_lock);
@@ -237,14 +250,15 @@ unlock:
 		put_page(table_page);
 }
 
-static void ept_invalidate(struct mm_struct *mm, unsigned long address,
-			   unsigned long size, bool zero_only)
+void ept_invalidate_range(struct mm_struct *mm, unsigned long address, unsigned long size)
 {
 	unsigned long start = (address >> PMD_SHIFT) << PAGE_SHIFT;
 	unsigned long end = start + ((size >> PMD_SHIFT) << PAGE_SHIFT);
 	unsigned long offset;
 	struct ept_view *view;
 
+	/* Pairs with the barrier in ept_fault(). */
+	smp_mb();
 	rcu_read_lock();
 	hash_for_each_possible_rcu(ept_views, view, node, (unsigned long)mm) {
 		if (view->address_space != mm)
@@ -252,26 +266,16 @@ static void ept_invalidate(struct mm_struct *mm, unsigned long address,
 		offset = max(start, view->first_offset);
 		for (; offset < end && offset - view->first_offset < view->length;
 		     offset += PAGE_SIZE)
-			ept_clear_entry(view, offset, zero_only);
+			ept_clear_entry(view, offset);
 	}
 	rcu_read_unlock();
-}
-
-void ept_invalidate_zero_page(struct mm_struct *mm, unsigned long address)
-{
-	ept_invalidate(mm, address, PMD_SIZE, true);
-}
-
-void ept_invalidate_range(struct mm_struct *mm, unsigned long address, unsigned long size)
-{
-	ept_invalidate(mm, address, size, false);
 }
 
 static int ept_mmap(struct file *file, struct vm_area_struct *memory_area)
 {
 	struct ept_view *view;
 
-	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID))
+	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 
 	if (memory_area->vm_flags & (VM_WRITE | VM_EXEC))
@@ -286,20 +290,20 @@ static int ept_mmap(struct file *file, struct vm_area_struct *memory_area)
 	vm_flags_clear(memory_area, VM_MAYWRITE | VM_MAYEXEC);
 	vm_flags_set(memory_area, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP |
 		     VM_DONTCOPY);
-	memory_area->vm_ops = &ept_mapping_operations;
+	memory_area->vm_ops = &ept_vm_ops;
 	ept_register_view(memory_area, view);
 	return 0;
 }
 
-static const struct file_operations ept_file_operations = {
+static const struct file_operations ept_fops = {
 	.owner = THIS_MODULE,
 	.mmap = ept_mmap,
 };
 
-static struct miscdevice ept_device = {
+static struct miscdevice ept_dev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "ept",
-	.fops = &ept_file_operations,
+	.fops = &ept_fops,
 	.mode = 0400,
 };
 
@@ -307,7 +311,7 @@ static int __init ept_init(void)
 {
 	int error;
 
-	error = misc_register(&ept_device);
+	error = misc_register(&ept_dev);
 	if (error)
 		return error;
 
@@ -317,7 +321,7 @@ static int __init ept_init(void)
 
 static void __exit ept_exit(void)
 {
-	misc_deregister(&ept_device);
+	misc_deregister(&ept_dev);
 }
 
 module_init(ept_init);

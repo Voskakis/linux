@@ -508,7 +508,6 @@ void free_pgtables(struct mmu_gather *tlb, struct unmap_desc *desc);
 
 void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte,
 		 unsigned long address);
-void ept_invalidate_zero_page(struct mm_struct *mm, unsigned long address);
 void ept_invalidate_range(struct mm_struct *mm, unsigned long address, unsigned long size);
 
 /**
